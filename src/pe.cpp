@@ -1,214 +1,184 @@
 ﻿#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-
-#include <algorithm>
 #include <cstdlib>
-#include <cstring>
-#include <limits>
-#include <memory>
-
 #include "pe.h"
-
 
 static void* LoadFileData(const wchar_t* path, size_t* size)
 {
-	HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_ATTRIBUTE_NORMAL, nullptr);
+	void* data = NULL;
+	LARGE_INTEGER fileSize;
+	DWORD bytesRead;
+	size_t remainingSize;
+	char* ptr;
+	const size_t chunkSize = 1 << 31; // 2GB
+	DWORD currentChunkSize;
+	HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_ATTRIBUTE_NORMAL, NULL);
 	if (hFile == INVALID_HANDLE_VALUE) {
-		return nullptr;
+		return NULL;
 	}
-    LARGE_INTEGER fileSize;
-    DWORD bytesRead;
-    size_t remainingSize;
-    void* data = nullptr;
-    char* ptr;
-    const size_t chunkSize = 1 << 31; // 2GB
-    DWORD currentChunkSize;
 	do {
 		if (!GetFileSizeEx(hFile, &fileSize)) {
 			break;
 		}
 		remainingSize = (size_t)fileSize.QuadPart;
 		*size = remainingSize;
-		data = std::malloc(remainingSize);
+		data = malloc(remainingSize);
 		if (!data) {
 			break;
 		}
 		ptr = (char*)data;
 		while (remainingSize > 0) {
-			currentChunkSize = static_cast<DWORD>(min(chunkSize, remainingSize));
-			if (!ReadFile(hFile, ptr, currentChunkSize, &bytesRead, nullptr)) {
-				std::free(data);
-				data = nullptr;
+			currentChunkSize = (DWORD)min(chunkSize, remainingSize);
+			if (!ReadFile(hFile, ptr, currentChunkSize, &bytesRead, NULL)) {
+				free(data);
+				data = NULL;
 				break;
 			}
 			ptr += bytesRead;
 			remainingSize -= bytesRead;
 		}
-	} while(false);
+	} while(FALSE);
 	CloseHandle(hFile);
 	return data;
 }
 
 static bool SaveFileData(const wchar_t* path, void* data, size_t size)
 {
-	HANDLE hFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE hFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (hFile == INVALID_HANDLE_VALUE)
         return FALSE;
-	DWORD written;
+	DWORD bytesWritten;
     size_t offset = 0;
-    bool r = true;
+    bool result = true;
     while (offset < size)
     {
-        const DWORD chunk = static_cast<DWORD>(min(size - offset, 1 << 31));
-        r = WriteFile(hFile, static_cast<BYTE*>(data) + offset, chunk, &written, nullptr);
-        if (!r)
+        const DWORD chunk = (DWORD)min(size - offset, 1 << 31);
+        result = WriteFile(hFile, (BYTE*)data + offset, chunk, &bytesWritten, NULL);
+        if (!result)
             break;
-        offset += written;
+        offset += bytesWritten;
     }
 	CloseHandle(hFile);
-	return r;
+	return result;
 }
 
 
-static bool Contains(size_t total, size_t offset, size_t length)
+bool LoadPE(PE_HANDLE hPE, uint8_t* fileData, size_t fileSize)
 {
-    return offset <= total && length <= total - offset;
-}
-
-static const IMAGE_NT_HEADERS *GetHeaders(const BYTE *data, size_t size)
-{
-    if (!data || size < sizeof(IMAGE_DOS_HEADER))
-        return nullptr;
-    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0)
-        return nullptr;
-    const size_t offset = static_cast<size_t>(dos->e_lfanew);
-    if (!Contains(size, offset, sizeof(IMAGE_NT_HEADERS)))
-        return nullptr;
-    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(data + offset);
+	PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)fileData;
+	if (fileSize < sizeof(IMAGE_DOS_HEADER))
+        return FALSE;
+	if (IMAGE_DOS_SIGNATURE != dos->e_magic)
+		return FALSE;
+	size_t offset = dos->e_lfanew;
+	PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((size_t)fileData + offset);
+	if (fileSize < offset +  sizeof(IMAGE_NT_HEADERS))
+        return FALSE;
+	if (IMAGE_NT_SIGNATURE != nt->Signature)
+		return FALSE;
 #ifdef _WIN64
-    constexpr WORD machine = IMAGE_FILE_MACHINE_AMD64;
+	if (IMAGE_FILE_MACHINE_AMD64 != nt->FileHeader.Machine) return FALSE;
 #else
-    constexpr WORD machine = IMAGE_FILE_MACHINE_I386;
+	if (IMAGE_FILE_MACHINE_I386 != nt->FileHeader.Machine) return FALSE;
 #endif
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != machine ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC ||
-        nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER))
-        return nullptr;
-    const size_t sectionOffset =
-        offset + FIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
-    const size_t sectionSize =
-        static_cast<size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
-    if (!Contains(size, sectionOffset, sectionSize) ||
-        !Contains(nt->OptionalHeader.SizeOfHeaders, sectionOffset, sectionSize) ||
-        nt->OptionalHeader.SizeOfHeaders > size ||
-        nt->OptionalHeader.SizeOfHeaders > nt->OptionalHeader.SizeOfImage)
-        return nullptr;
-    return nt;
+
+	offset += FIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+	if (fileSize < offset)
+        return FALSE;
+	hPE->ImageSize = nt->OptionalHeader.SizeOfImage;
+	hPE->buffer = (uint8_t*)VirtualAlloc(NULL, hPE->ImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (hPE->buffer == NULL)
+		return FALSE;
+
+	// Header
+	memcpy(hPE->buffer, fileData, nt->OptionalHeader.SizeOfHeaders);
+
+	// Section
+	PIMAGE_SECTION_HEADER sections = (PIMAGE_SECTION_HEADER)((size_t)fileData + offset);
+	WORD sectionNumber = nt->FileHeader.NumberOfSections;
+	for (WORD i = 0; i < sectionNumber; i++)
+	{
+		memcpy(hPE->buffer + sections[i].VirtualAddress, fileData + sections[i].PointerToRawData, sections[i].SizeOfRawData);
+	}
+
+	hPE->ImageBase = nt->OptionalHeader.ImageBase;
+	return TRUE;
+}
+
+uint8_t* SavePE(PE_HANDLE hPE, size_t* size)
+{
+	PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)hPE->buffer;
+	PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((uint8_t*)hPE->buffer + dos->e_lfanew);
+	dos->e_magic = IMAGE_DOS_SIGNATURE;
+	nt->Signature = IMAGE_NT_SIGNATURE;
+	PIMAGE_DATA_DIRECTORY pDir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY];
+	pDir->VirtualAddress = 0;
+	pDir->Size = 0;
+
+	// 计算文件大小
+	DWORD fileSize = nt->OptionalHeader.SizeOfHeaders;
+	WORD nSections = nt->FileHeader.NumberOfSections;
+	IMAGE_SECTION_HEADER *pSec = IMAGE_FIRST_SECTION(nt);
+	for (WORD i = 0; i < nSections; ++i)
+	{
+		DWORD end = pSec[i].PointerToRawData + pSec[i].SizeOfRawData;
+		if (end > fileSize) fileSize = end;
+	}
+	*size = fileSize;
+
+	uint8_t* fileBuffer = (uint8_t*)malloc(fileSize);
+	if(fileBuffer)
+	{
+		memset(fileBuffer, 0, fileSize);
+
+		// Copy the file header
+		memcpy(fileBuffer, hPE->buffer, nt->OptionalHeader.SizeOfHeaders);
+
+		// Copy each section back
+		for (WORD i = 0; i < nSections; ++i, ++pSec)
+		{
+			memcpy(fileBuffer + pSec->PointerToRawData, hPE->buffer + pSec->VirtualAddress, pSec->SizeOfRawData);
+		}
+	}
+	return fileBuffer;
+}
+
+void ClosePE(PE_HANDLE hPE)
+{
+    if (hPE->buffer)
+	    VirtualFree(hPE->buffer, 0, MEM_RELEASE);
+	hPE->buffer = NULL;
+}
+
+bool LoadPEFile(PE_HANDLE hPE, const wchar_t* fileName)
+{
+	size_t fileSize;
+	uint8_t* fileData = (uint8_t*)LoadFileData(fileName, &fileSize);
+	if (!fileData)
+	{
+		return FALSE;
+	}
+	bool result = LoadPE(hPE, fileData, fileSize);
+	free(fileData);
+	return result;
+}
+
+bool SavePEFile(PE_HANDLE hPE, const wchar_t* fileName)
+{
+	size_t fileSize;
+	uint8_t* fileData = SavePE(hPE, &fileSize);
+	if (!fileData)
+	{
+		return FALSE;
+	}
+	bool result = SaveFileData(fileName, fileData, fileSize);
+	free(fileData);
+	return result;
 }
 
 PE_IMAGE::~PE_IMAGE()
 {
     ClosePE(this);
-}
-
-bool LoadPE(PE_HANDLE image, const uint8_t *data, size_t size)
-{
-    const auto *nt = GetHeaders(data, size);
-    if (!nt)
-        return FALSE;
-    const auto *sections = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
-    {
-        const auto &section = sections[i];
-        if (!Contains(nt->OptionalHeader.SizeOfImage, section.VirtualAddress,
-                      (std::max)(section.Misc.VirtualSize, section.SizeOfRawData)) ||
-            (section.SizeOfRawData && !Contains(size, section.PointerToRawData, section.SizeOfRawData)))
-            return FALSE;
-    }
-    auto *buffer = static_cast<BYTE *>(
-        VirtualAlloc(nullptr, nt->OptionalHeader.SizeOfImage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!buffer)
-        return FALSE;
-    std::memcpy(buffer, data, nt->OptionalHeader.SizeOfHeaders);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
-        if (sections[i].SizeOfRawData)
-            std::memcpy(buffer + sections[i].VirtualAddress, data + sections[i].PointerToRawData,
-                        sections[i].SizeOfRawData);
-    const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
-    const UINT_PTR imageBase = static_cast<UINT_PTR>(nt->OptionalHeader.ImageBase);
-    ClosePE(image);
-    image->buffer = buffer;
-    image->ImageSize = imageSize;
-    image->ImageBase = imageBase;
-    return TRUE;
-}
-
-uint8_t *SavePE(PE_HANDLE image, size_t *size)
-{
-    *size = 0;
-    if (!image)
-        return nullptr;
-    const auto *nt = GetHeaders(image->buffer, image->ImageSize);
-    if (!nt)
-        return nullptr;
-    const auto *sections = IMAGE_FIRST_SECTION(nt);
-    size_t fileSize = nt->OptionalHeader.SizeOfHeaders;
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
-    {
-        const auto &section = sections[i];
-        if (!Contains(image->ImageSize, section.VirtualAddress, section.SizeOfRawData) ||
-            !Contains(MAXDWORD, section.PointerToRawData, section.SizeOfRawData))
-            return nullptr;
-        fileSize = (std::max)(fileSize, static_cast<size_t>(section.PointerToRawData) + section.SizeOfRawData);
-    }
-    auto *data = static_cast<BYTE *>(std::calloc(fileSize, 1));
-    if (!data)
-        return nullptr;
-    std::memcpy(data, image->buffer, nt->OptionalHeader.SizeOfHeaders);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
-        if (sections[i].SizeOfRawData)
-            std::memcpy(data + sections[i].PointerToRawData, image->buffer + sections[i].VirtualAddress,
-                        sections[i].SizeOfRawData);
-    // The certificate overlay is not retained when rebuilding the executable.
-    auto *outputNt = reinterpret_cast<IMAGE_NT_HEADERS *>(
-        data + reinterpret_cast<const IMAGE_DOS_HEADER *>(data)->e_lfanew);
-    outputNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY] = {};
-    *size = fileSize;
-    return data;
-}
-
-void ClosePE(PE_HANDLE image)
-{
-    if (image->buffer)
-        VirtualFree(image->buffer, 0, MEM_RELEASE);
-    image->buffer = nullptr;
-    image->ImageSize = 0;
-    image->ImageBase = 0;
-}
-
-bool LoadPEFile(PE_HANDLE image, const wchar_t* path)
-{
-	size_t fileSize;
-	BYTE* fileData = (BYTE*)LoadFileData(path, &fileSize);
-	if (!fileData) {
-		return FALSE;
-	}
-	BOOL isOK = LoadPE(image, fileData, fileSize);
-	std::free(fileData);
-	return isOK;
-}
-
-bool SavePEFile(PE_HANDLE image, const wchar_t* path)
-{
-	size_t fileSize;
-	BYTE* fileData = SavePE(image, &fileSize);
-	if (!fileData) {
-		return FALSE;
-	}
-	BOOL isOK = SaveFileData(path, fileData, fileSize);
-	std::free(fileData);
-	return isOK;
 }
 
 uintptr_t ToBufferAddress(PE_HANDLE hPE, uintptr_t Address)

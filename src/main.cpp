@@ -105,9 +105,11 @@ int Run(int argc, wchar_t *argv[])
         PrintMessage(L"补丁应用失败：无法定位有效的特征码或目标地址\n");
         return 1;
     }
-    if (options.sourceLanguage && !ProcessLanguages(&image, options.sourceLanguage,
-                                                    options.destinationLanguage, options.outputLanguage))
+    if (options.sourceLanguage &&
+        !ProcessLanguages(&image, options.sourceLanguage, options.destinationLanguage, options.outputLanguage))
+    {
         return 1;
+    }
     if (options.outputFile && !SavePEFile(&image, options.outputFile))
     {
         PrintMessage(L"保存 PE 文件失败：%ls\n", options.outputFile);

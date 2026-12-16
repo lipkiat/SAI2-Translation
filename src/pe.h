@@ -1,7 +1,6 @@
 ﻿#pragma once
 #include <cstdint>
 
-// Owns an image mapped for editing, never for execution.
 struct PE_IMAGE
 {
     uint8_t *buffer = nullptr;
@@ -16,7 +15,6 @@ struct PE_IMAGE
 using PE_HANDLE = PE_IMAGE *;
 
 bool LoadPE(PE_HANDLE image, const uint8_t *data, size_t size);
-// The returned buffer must be released with std::free.
 uint8_t *SavePE(PE_HANDLE image, size_t *size);
 void ClosePE(PE_HANDLE image);
 
